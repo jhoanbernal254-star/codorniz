@@ -100,10 +100,12 @@ function localStore(){
   const save=()=>{try{localStorage.setItem(K,JSON.stringify(db))}catch{}};
   try{db=JSON.parse(localStorage.getItem(K))||ejemplo()}catch{db=ejemplo()}
   return {
-    put(c,r){const i=db[c].findIndex(x=>x.id===r.id);i<0?db[c].push(r):db[c][i]=r;save();render()},
+    put(c,r){const i=db[c].findIndex(x=>x.id===r.id);i<0?db[c].push(r):db[c][i]={...db[c][i],...r};save();render()},
+    async cortar(k,reg){COLS.forEach(c=>reg[c].forEach(x=>x.corte=k.id));db.cortes=[...(db.cortes||[]),k];save();render()},
+    async anular(id){COLS.forEach(c=>db[c].forEach(x=>{if(x.corte===id)delete x.corte}));db.cortes=db.cortes.filter(k=>k.id!==id);save();render()},
     del(c,id){db[c]=db[c].filter(x=>x.id!==id);save();render()},
     cfg(v){db.cfg=v;save();render()},
-    async putMany(n){COLS.forEach(c=>db[c]=[...new Map([...db[c],...n[c]].map(x=>[x.id,x])).values()]);save();render()},
+    async putMany(n){COLS.forEach(c=>db[c]=[...new Map([...db[c],...n[c].map(x=>({...db[c].find(o=>o.id===x.id),...x}))].map(x=>[x.id,x])).values()]);save();render()},
     reset(v){db=v;save();render()}
   };
 }
@@ -115,25 +117,29 @@ async function fireStore(){
   let subs=[],user;
   const fail=e=>aviso('No se pudo guardar o leer: '+e.code);
   const meta=r=>({...r,por:user.email,actualizado:new Date().toISOString()});
+  const lotes=async ops=>{for(let i=0;i<ops.length;i+=400){const b=F.writeBatch(fs);ops.slice(i,i+400).forEach(f=>f(b));await b.commit()}};
   $('#lf').onsubmit=async e=>{e.preventDefault();$('#le').textContent='';
     try{await A.signInWithEmailAndPassword(auth,$('#em').value,$('#pw').value)}catch{$('#le').textContent='Correo o contraseña incorrectos.'}};
   A.onAuthStateChanged(auth,u=>{user=u;subs.forEach(s=>s());subs=[];$('#login').hidden=!!u;
     if(!u){db={produccion:[],ventas:[],gastos:[],cfg:{...BASE}};render();return}
     COLS.forEach(c=>subs.push(F.onSnapshot(F.collection(fs,c),s=>{db[c]=s.docs.map(d=>({...d.data(),id:d.id}));render()},fail)));
+    subs.push(F.onSnapshot(F.collection(fs,'cortes'),s=>{db.cortes=s.docs.map(d=>({...d.data(),id:d.id}));render()},fail));
     subs.push(F.onSnapshot(F.doc(fs,'config','general'),s=>{db.cfg={...BASE,...s.data()};render()},fail));
   });
   return {
-    put(c,r){F.setDoc(F.doc(fs,c,r.id),meta(r)).catch(fail)},
+    put(c,r){F.setDoc(F.doc(fs,c,r.id),meta(r),{merge:true}).catch(fail)},
+    async cortar(k,reg){await lotes(COLS.flatMap(c=>reg[c].map(x=>b=>b.update(F.doc(fs,c,x.id),{corte:k.id}))).concat(b=>b.set(F.doc(fs,'cortes',k.id),meta(k))))},
+    async anular(id){await lotes(COLS.flatMap(c=>db[c].filter(x=>x.corte===id).map(x=>b=>b.update(F.doc(fs,c,x.id),{corte:F.deleteField()}))).concat(b=>b.delete(F.doc(fs,'cortes',id))))},
     del(c,id){F.deleteDoc(F.doc(fs,c,id)).catch(fail)},
     cfg(v){F.setDoc(F.doc(fs,'config','general'),meta(v)).catch(fail)},
     salir(){A.signOut(auth)},
     async putMany(n){const t=COLS.flatMap(c=>n[c].map(r=>[c,r]));
-      for(let i=0;i<t.length;i+=400){const b=F.writeBatch(fs);t.slice(i,i+400).forEach(([c,r])=>b.set(F.doc(fs,c,r.id),meta(r)));await b.commit()}}
+      for(let i=0;i<t.length;i+=400){const b=F.writeBatch(fs);t.slice(i,i+400).forEach(([c,r])=>b.set(F.doc(fs,c,r.id),meta(r),{merge:true}));await b.commit()}}
   };
 }
 
 /* ====== Cálculos ====== */
-const stock=(sin)=>sum(db.produccion,x=>x.buenos)-sum(db.ventas.filter(v=>v.id!==sin),x=>x.huevos);
+const stock=(sin)=>(cortes().at(-1)?.arrastre||0)+sum(abiertos('produccion'),x=>x.buenos)-sum(abiertos('ventas').filter(v=>v.id!==sin),x=>x.huevos);
 function mes(offset){
   const d=new Date();d.setDate(1);d.setMonth(d.getMonth()-offset);const m=iso(d).slice(0,7);
   const dia=today().slice(8);
@@ -154,8 +160,8 @@ function chart(){
 const valor=n=>{const c=db.cfg;return n>0?Math.floor(n/c.porCubeta)*c.pCubeta+(n%c.porCubeta)*c.pHuevo:0};
 const cub=n=>`${num(Math.floor(n/db.cfg.porCubeta))} cubetas + ${n%db.cfg.porCubeta} huevos`;
 function resumenHuevos(){
-  const d=stock(),vh=sum(db.ventas,v=>v.huevos),vv=sum(db.ventas,v=>v.total),pend=sum(db.ventas,v=>v.total-v.pagado);
-  return `<div class="card"><h3>Huevos y su valor (acumulado)</h3>
+  const d=stock(),a=abiertos('ventas'),vh=sum(a,v=>v.huevos),vv=sum(a,v=>v.total),pend=sum(a,v=>v.total-v.pagado);
+  return `<div class="card"><h3>Huevos y su valor (cuenta actual)</h3>
 <div class="row"><div><b>Disponibles para la venta</b><small>${num(d)} huevos · ${cub(d)}</small></div><b class="d">${cop(valor(d))}</b></div>
 <div class="row"><div><b>Vendidos</b><small>${num(vh)} huevos · cobrado ${cop(vv-pend)} · por cobrar ${cop(pend)}</small></div><b class="d">${cop(vv)}</b></div>
 <div class="row"><div><b>Valor total</b><small>${num(d+vh)} huevos, vendidos y sin vender</small></div><b class="d">${cop(vv+valor(d))}</b></div></div>`;
@@ -193,25 +199,26 @@ const desc={
   gastos:r=>[esc(r.categoria),`${esc(r.desc)} ${r.proveedor?'· '+esc(r.proveedor):''}`,cop(r.total)]
 };
 const orden=a=>[...a].sort((x,y)=>y.fecha.localeCompare(x.fecha));
-const lista=(c)=>orden(db[c]).slice(0,40).map(r=>{const[t,s,v]=desc[c](r);return `<div class="row"><div><b>${t}</b><small>${fecha(r.fecha)} · ${s}</small></div><div class="d"><b>${v}</b><br>${c==='ventas'&&r.pagado<r.total?`<button class="m" data-abono="${r.id}">Abonar</button> `:''}<button class="m s" data-edit="${c}:${r.id}">Editar</button> <button class="m x" data-del="${c}:${r.id}" aria-label="Borrar">✕</button></div></div>`}).join('')||'<p>Aún no hay registros.</p>';
+const lista=(c)=>orden(db[c]).slice(0,40).map(r=>{const[t,s,v]=desc[c](r);return `<div class="row"><div><b>${t}</b><small>${fecha(r.fecha)} · ${s}</small></div><div class="d"><b>${v}</b><br>${c==='ventas'&&r.pagado<r.total?`<button class="m" data-abono="${r.id}">Abonar</button> `:''}${r.corte?'<small>✔ En cuentas</small>':`<button class="m s" data-edit="${c}:${r.id}">Editar</button> <button class="m x" data-del="${c}:${r.id}" aria-label="Borrar">✕</button>`}</div></div>`}).join('')||'<p>Aún no hay registros.</p>';
 
-const VIEWS={inicio:'Inicio',produccion:'Producción',ventas:'Ventas',gastos:'Gastos',informe:'Informe mensual',datos:'Subir y exportar',ajustes:'Ajustes'};
+const VIEWS={inicio:'Inicio',produccion:'Producción',ventas:'Ventas',gastos:'Gastos',informe:'Informe mensual',datos:'Subir y exportar',cortes:'Cuentas con socios',ajustes:'Ajustes'};
 function render(){
   const c=db.cfg;
   $('#nav').innerHTML=Object.entries(VIEWS).map(([k,v])=>`<button data-view="${k}" class="${k===view?'on':''}">${v}</button>`).join('')+(store?.salir?'<button data-salir>Cerrar sesión</button>':'');
   $('#tit').textContent=VIEWS[view];$('#sub').textContent=c.nombre;
   let h='';
   if(view==='inicio'){
-    const m=mes(0),p=mes(1),g=m.ventas-m.gastos;
+    const m=cuentas('9999'),g=m.ventas-m.gastos,u=cortes().at(-1),desde=u?`<small>desde el corte del ${fecha(u.hasta)}</small>`:'';
     const hoy=sum(db.produccion.filter(x=>x.fecha===today()),x=>x.buenos),ayer=sum(db.produccion.filter(x=>x.fecha===ago(1)),x=>x.buenos);
     const dias=new Set(db.produccion.map(x=>x.fecha)).size,prom=sum(db.produccion,x=>x.buenos)/(dias||1);
     const recientes=orden(COLS.flatMap(k=>db[k].map(r=>({...r,k})))).slice(0,5);
-    h=`<div class="grid">${kpi('Huevos hoy',num(hoy),delta(hoy,ayer)+' <small>vs. ayer</small>')}${kpi('Producción del mes',num(m.prod),delta(m.prod,p.prod))}${kpi('Ventas del mes',cop(m.ventas),delta(m.ventas,p.ventas))}${kpi('Gastos del mes',cop(m.gastos),delta(m.gastos,p.gastos,1))}${kpi('Ganancia estimada',cop(g),`<small>Margen: ${m.ventas?(g/m.ventas*100).toFixed(1).replace('.',','):0}%</small>`,'big')}${kpi('Por cobrar',cop(sum(db.ventas,v=>v.total-v.pagado)))}</div>
+    h=`<div class="grid">${kpi('Huevos hoy',num(hoy),delta(hoy,ayer)+' <small>vs. ayer</small>')}${kpi('Producción actual',num(m.producidos),desde)}${kpi('Ventas',cop(m.ventas),desde)}${kpi('Gastos',cop(m.gastos),desde)}${kpi('Ganancia estimada',cop(g),`<small>Margen: ${m.ventas?(g/m.ventas*100).toFixed(1).replace('.',','):0}%</small>`,'big')}${kpi('Por cobrar',cop(sum(db.ventas,v=>v.total-v.pagado)))}</div>
 ${resumenHuevos()}
 <div class="card"><h3>Producción de huevos</h3><button class="m ${rango==7?'':'s'}" data-rango="7">Semana</button> <button class="m ${rango==30?'':'s'}" data-rango="30">30 días</button>${chart()}</div>
-<div class="grid">${kpi('Postura',c.ponedoras?Math.round(prom/c.ponedoras*100)+'%':'—',`<small>${num(c.ponedoras)} ponedoras de ${num(c.aves)}</small>`)}${kpi('Promedio diario',num(prom))}${kpi('Costo por huevo del mes',m.prod?cop(m.gastos/m.prod):'—',m.prod?`<small>Cubeta: ${cop(m.gastos/m.prod*c.porCubeta)}</small>`:'')}</div>
+<div class="grid">${kpi('Postura',c.ponedoras?Math.round(prom/c.ponedoras*100)+'%':'—',`<small>${num(c.ponedoras)} ponedoras de ${num(c.aves)}</small>`)}${kpi('Promedio diario',num(prom))}${kpi('Costo por huevo',m.producidos?cop(m.gastos/m.producidos):'—',m.producidos?`<small>Cubeta: ${cop(m.gastos/m.producidos*c.porCubeta)}</small>`:'')}</div>
 <div class="card"><h3>Actividad reciente</h3>${recientes.map(r=>{const[t,s,v]=desc[r.k](r);return `<div class="row"><div><b>${t}</b><small>${fecha(r.fecha)} · ${VIEWS[r.k]}</small></div><b>${v}</b></div>`}).join('')||'<p>Sin movimientos.</p>'}</div>`;
   }else if(view==='informe'){h=informe();
+  }else if(view==='cortes'){h=vistaCortes();
   }else if(view==='datos'){
     h=`<div class="card"><h3>Subir información anterior</h3><p>Llena la plantilla de Excel y súbela aquí. Antes de guardar verás un resumen.</p><label for="xl">Archivo .xlsx</label><input id="xl" type="file" accept=".xlsx"></div><div class="card"><h3>Exportar a Excel</h3><p style="margin-bottom:10px">Producción, ventas y gastos de todas las fechas.</p>${fuera?'<button data-todo>Descargar todo</button>':'<p>Disponible en tu página de GitHub.</p>'}</div>`;
   }else if(view==='ajustes'){
@@ -363,6 +370,34 @@ function exportarTodo(){
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='codorniz-'+today()+'.xlsx';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
 
+/* ====== Corte de cuentas ====== */
+const abiertos=c=>db[c].filter(x=>!x.corte);
+const cortes=()=>[...(db.cortes||[])].sort((a,b)=>a.creado.localeCompare(b.creado));
+function cuentas(hasta){
+  const f=c=>abiertos(c).filter(x=>x.fecha<=hasta),p=f('produccion'),v=f('ventas'),g=f('gastos');
+  const ventas=sum(v,x=>x.total),cobrado=sum(v,x=>x.pagado),gastos=sum(g,x=>x.total),producidos=sum(p,x=>x.buenos),vendidos=sum(v,x=>x.huevos);
+  return {registros:{produccion:p,ventas:v,gastos:g},n:p.length+v.length+g.length,producidos,vendidos,sobran:(cortes().at(-1)?.arrastre||0)+producidos-vendidos,ventas,cobrado,gastos};
+}
+const resumenCorte=(c,socios)=>`${[['Huevos producidos',num(c.producidos)],['Huevos vendidos',num(c.vendidos)],['Huevos sin vender',num(c.sobran)],['Ventas',cop(c.ventas)],['Por cobrar',cop(c.ventas-c.cobrado)],['Gastos',cop(c.gastos)],['Ganancia',cop(c.ventas-c.gastos)],['Ganancia ya cobrada',cop(c.cobrado-c.gastos)],...(socios>1?[[`Por socio (${socios}, partes iguales, sobre lo cobrado)`,cop((c.cobrado-c.gastos)/socios)]]:[])].map(([a,b])=>`<div class="row"><span>${a}</span><b class="d">${b}</b></div>`).join('')}`;
+function vistaCortes(){
+  const l=cortes().reverse();
+  return `<div class="card"><h3>Cuenta actual</h3>${resumenCorte(cuentas('9999'),0)}<p style="margin-top:12px"><button data-cortar>Finalizar cuentas</button></p></div>`
+  +`<div class="card"><h3>Cuentas ya hechas</h3>${l.map((c,i)=>`<details style="padding:8px 0;border-bottom:1px solid #eceee4"><summary><b>Hasta el ${fecha(c.hasta)}</b> · ${num(c.producidos)} huevos ${c.nota?'· '+esc(c.nota):''}</summary>${resumenCorte(c,c.socios)}${c.arrastre?`<p style="margin-top:6px">Pasaron ${num(c.arrastre)} huevos al siguiente periodo.</p>`:''}${i===0?`<p style="margin-top:8px"><button class="m x" data-anular="${c.id}">Anular este corte</button></p>`:''}</details>`).join('')||'<p>Todavía no has hecho ningún corte.</p>'}</div>`;
+}
+function hacerCorte(){
+  const f=modal('Finalizar cuentas',inp('hasta','Contar hasta esta fecha',today(),'date')+inp('socios','Número de socios',2,'number','min="1" step="1"')
+    +'<label for="f_sobran">Huevos sin vender</label><select id="f_sobran" name="sobran"><option value="0">Ya quedan en cuentas (empezar en 0)</option><option value="1">Pasan al siguiente periodo</option></select>'
+    +inp('nota','Nota (opcional)','','text')+'<div id="prev" style="margin-top:12px"></div>',d=>{
+    const c=cuentas(d.hasta);
+    if(!d.hasta||!c.n)return 'No hay registros sin cuadrar hasta esa fecha.';
+    if(d.sobran==='1'&&c.sobran<0)return 'No pueden pasar huevos en negativo. Revisa producción y ventas.';
+    const {registros,n,...totales}=c,corte={id:uid(),creado:new Date().toISOString(),hasta:d.hasta,nota:d.nota,socios:+d.socios||1,arrastre:d.sobran==='1'?c.sobran:0,...totales};
+    store.cortar(corte,registros).then(()=>aviso('Cuentas finalizadas. Los contadores empiezan de nuevo.')).catch(()=>aviso('No se pudo guardar el corte. Revisa la conexión.'));
+  },'Finalizar');
+  const ver=()=>f.querySelector('#prev').innerHTML=resumenCorte(cuentas(f.hasta.value),+f.socios.value);
+  f.oninput=ver;ver();
+}
+
 /* ====== Ventanas y formularios ====== */
 function modal(titulo,body,ok,okText='Guardar'){
   const m=$('#modal');m.innerHTML=`<form><h3>${titulo}</h3>${body}<p class="err" style="color:var(--r);margin-top:8px"></p><div class="acts"><button type="button" class="s">Cancelar</button><button>${okText}</button></div></form>`;m.hidden=false;
@@ -421,6 +456,8 @@ document.addEventListener('click',e=>{
   else if(d.new)formulario(d.new);
   else if('csv'in d)descargarCSV();
   else if('todo'in d)exportarTodo();
+  else if('cortar'in d)hacerCorte();
+  else if(d.anular)confirmar('Los registros de este corte vuelven a la cuenta actual.',()=>store.anular(d.anular).catch(()=>aviso('No se pudo anular.')));
   else if('pdf'in d)print();
   else if(d.edit){const[c,id]=d.edit.split(':');formulario(c,db[c].find(x=>x.id===id))}
   else if(d.del){const[c,id]=d.del.split(':');
