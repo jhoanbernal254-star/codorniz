@@ -61,8 +61,15 @@ svg.ch{width:100%;height:auto;display:block}
 <div id="modal" hidden></div>
 <script type="module">
 /* ====== CONFIGURACIÓN DE FIREBASE ======
-   Pega aquí tu firebaseConfig. Con null la app funciona en modo de prueba. */
-const FIREBASE_CONFIG = null;
+   Con null la app funciona en modo de prueba. */
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyDrch3mv_zdWFwaGDTM-PvsfqWLtC1Ysyc",
+  authDomain: "codorniz-a8e0c.firebaseapp.com",
+  projectId: "codorniz-a8e0c",
+  storageBucket: "codorniz-a8e0c.firebasestorage.app",
+  messagingSenderId: "729283785078",
+  appId: "1:729283785078:web:7b9d894db52f6fbd7c4a57"
+};
 
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
@@ -286,7 +293,7 @@ document.addEventListener('submit',e=>{if(e.target.id!=='cf')return;e.preventDef
   if(v.ponedoras>v.aves)return aviso('Las ponedoras no pueden ser más que las codornices.');
   store.cfg(v);aviso('Ajustes guardados.')});
 
-if(FIREBASE_CONFIG){$('#login').hidden=false;render();
+if(FIREBASE_CONFIG){render();
   try{store=await fireStore()}catch{$('#le').textContent='No se pudo conectar con Firebase. Revisa tu internet.'}
 }else{store=localStore();$('#demo').hidden=false;render()}
 window.claude?.hot?.snapshot?.(()=>({view}));
