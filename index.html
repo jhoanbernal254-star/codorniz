@@ -103,6 +103,7 @@ function localStore(){
     put(c,r){const i=db[c].findIndex(x=>x.id===r.id);i<0?db[c].push(r):db[c][i]=r;save();render()},
     del(c,id){db[c]=db[c].filter(x=>x.id!==id);save();render()},
     cfg(v){db.cfg=v;save();render()},
+    async putMany(n){COLS.forEach(c=>db[c]=[...new Map([...db[c],...n[c]].map(x=>[x.id,x])).values()]);save();render()},
     reset(v){db=v;save();render()}
   };
 }
@@ -125,7 +126,9 @@ async function fireStore(){
     put(c,r){F.setDoc(F.doc(fs,c,r.id),meta(r)).catch(fail)},
     del(c,id){F.deleteDoc(F.doc(fs,c,id)).catch(fail)},
     cfg(v){F.setDoc(F.doc(fs,'config','general'),meta(v)).catch(fail)},
-    salir(){A.signOut(auth)}
+    salir(){A.signOut(auth)},
+    async putMany(n){const t=COLS.flatMap(c=>n[c].map(r=>[c,r]));
+      for(let i=0;i<t.length;i+=400){const b=F.writeBatch(fs);t.slice(i,i+400).forEach(([c,r])=>b.set(F.doc(fs,c,r.id),meta(r)));await b.commit()}}
   };
 }
 
@@ -192,7 +195,7 @@ const desc={
 const orden=a=>[...a].sort((x,y)=>y.fecha.localeCompare(x.fecha));
 const lista=(c)=>orden(db[c]).slice(0,40).map(r=>{const[t,s,v]=desc[c](r);return `<div class="row"><div><b>${t}</b><small>${fecha(r.fecha)} · ${s}</small></div><div class="d"><b>${v}</b><br>${c==='ventas'&&r.pagado<r.total?`<button class="m" data-abono="${r.id}">Abonar</button> `:''}<button class="m s" data-edit="${c}:${r.id}">Editar</button> <button class="m x" data-del="${c}:${r.id}" aria-label="Borrar">✕</button></div></div>`}).join('')||'<p>Aún no hay registros.</p>';
 
-const VIEWS={inicio:'Inicio',produccion:'Producción',ventas:'Ventas',gastos:'Gastos',informe:'Informe mensual',ajustes:'Ajustes'};
+const VIEWS={inicio:'Inicio',produccion:'Producción',ventas:'Ventas',gastos:'Gastos',informe:'Informe mensual',datos:'Subir y exportar',ajustes:'Ajustes'};
 function render(){
   const c=db.cfg;
   $('#nav').innerHTML=Object.entries(VIEWS).map(([k,v])=>`<button data-view="${k}" class="${k===view?'on':''}">${v}</button>`).join('')+(store?.salir?'<button data-salir>Cerrar sesión</button>':'');
@@ -209,12 +212,155 @@ ${resumenHuevos()}
 <div class="grid">${kpi('Postura',c.ponedoras?Math.round(prom/c.ponedoras*100)+'%':'—',`<small>${num(c.ponedoras)} ponedoras de ${num(c.aves)}</small>`)}${kpi('Promedio diario',num(prom))}${kpi('Costo por huevo del mes',m.prod?cop(m.gastos/m.prod):'—',m.prod?`<small>Cubeta: ${cop(m.gastos/m.prod*c.porCubeta)}</small>`:'')}</div>
 <div class="card"><h3>Actividad reciente</h3>${recientes.map(r=>{const[t,s,v]=desc[r.k](r);return `<div class="row"><div><b>${t}</b><small>${fecha(r.fecha)} · ${VIEWS[r.k]}</small></div><b>${v}</b></div>`}).join('')||'<p>Sin movimientos.</p>'}</div>`;
   }else if(view==='informe'){h=informe();
+  }else if(view==='datos'){
+    h=`<div class="card"><h3>Subir información anterior</h3><p>Llena la plantilla de Excel y súbela aquí. Antes de guardar verás un resumen.</p><label for="xl">Archivo .xlsx</label><input id="xl" type="file" accept=".xlsx"></div><div class="card"><h3>Exportar a Excel</h3><p style="margin-bottom:10px">Producción, ventas y gastos de todas las fechas.</p>${fuera?'<button data-todo>Descargar todo</button>':'<p>Disponible en tu página de GitHub.</p>'}</div>`;
   }else if(view==='ajustes'){
     h=`<form id="cf" class="card">${[['nombre','Nombre del criadero','text'],['porCubeta','Huevos por cubeta','number'],['pHuevo','Precio por huevo','number'],['pCubeta','Precio por cubeta','number'],['aves','Codornices en total','number'],['ponedoras','Ponedoras','number']].map(([k,l,t])=>`<label for="c_${k}">${l}</label><input id="c_${k}" name="${k}" type="${t}" min="1" required value="${esc(c[k])}">`).join('')}<p style="margin-top:14px"><button>Guardar ajustes</button></p></form>`
       +(store?.reset?'<div class="card"><h3>Datos de prueba</h3><button class="x" data-vaciar>Empezar en blanco</button> <button class="s" data-ejemplo>Volver a los ejemplos</button></div>':'')
       +'<div class="card"><h3>Respaldo</h3><button class="s" data-copiar>Copiar mis datos</button></div>';
   }else h=`<p style="margin-bottom:12px"><button data-new="${view}">+ Registrar ${view==='ventas'?'venta':view==='gastos'?'gasto':'recolección'}</button></p>${view==='ventas'?`<div class="card k"><small>Huevos disponibles para vender</small><strong>${num(stock())}</strong><small>${cub(stock())} · valen ${cop(valor(stock()))}</small></div>`:''}<div class="card">${lista(view)}</div>`;
   $('#view').innerHTML=h;
+}
+
+/* ====== Excel: subir y exportar ====== */
+const HOJAS={
+  produccion:['Produccion',['Fecha','Buenos','Rotos','Descartados','Observaciones']],
+  ventas:['Ventas',['Fecha','Cliente','Presentacion','Cantidad','Precio unitario','Descuento','Pagado','Medio de pago','Huevos por cubeta']],
+  gastos:['Gastos',['Fecha','Categoria','Descripcion','Cantidad','Valor unitario','Proveedor']]
+};
+const norm=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase();
+
+async function leerXlsx(file){
+  const buf=new Uint8Array(await file.arrayBuffer()),dv=new DataView(buf.buffer);
+  let e=buf.length-22;while(e>=0&&dv.getUint32(e,true)!==0x06054b50)e--;
+  if(e<0)throw new Error('no es xlsx');
+  const files={};let p=dv.getUint32(e+16,true);
+  for(let i=0;i<dv.getUint16(e+10,true);i++){
+    const nl=dv.getUint16(p+28,true),off=dv.getUint32(p+42,true);
+    const start=off+30+dv.getUint16(off+26,true)+dv.getUint16(off+28,true);
+    files[new TextDecoder().decode(buf.subarray(p+46,p+46+nl))]={m:dv.getUint16(p+10,true),d:buf.subarray(start,start+dv.getUint32(p+20,true))};
+    p+=46+nl+dv.getUint16(p+30,true)+dv.getUint16(p+32,true);
+  }
+  const xml=async n=>{const f=files[n];if(!f)return null;
+    const t=f.m?await new Response(new Blob([f.d]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text():new TextDecoder().decode(f.d);
+    return new DOMParser().parseFromString(t,'application/xml')};
+  const tags=(n,t)=>[...n.getElementsByTagNameNS('*',t)];
+  const texto=n=>tags(n,'t').filter(t=>t.parentNode.localName!=='rPh').map(t=>t.textContent).join('');
+  const ss=await xml('xl/sharedStrings.xml'),shared=ss?tags(ss,'si').map(texto):[];
+  const rels={};tags(await xml('xl/_rels/workbook.xml.rels'),'Relationship').forEach(r=>rels[r.getAttribute('Id')]=r.getAttribute('Target'));
+  const out={};
+  for(const s of tags(await xml('xl/workbook.xml'),'sheet')){
+    const rid=s.getAttribute('r:id'),t=rels[rid];
+    const doc=await xml(t.startsWith('/')?t.slice(1):'xl/'+t);
+    out[norm(s.getAttribute('name'))]=tags(doc,'row').map(row=>{
+      const a=[];
+      tags(row,'c').forEach(c=>{
+        const col=[...c.getAttribute('r').replace(/\d/g,'')].reduce((n,l)=>n*26+l.charCodeAt(0)-64,0)-1;
+        const v=tags(c,'v')[0]?.textContent,tp=c.getAttribute('t');
+        a[col]=tp==='s'?shared[+v]:tp==='inlineStr'?texto(c):tp==='str'?v:v===undefined?'':+v;
+      });
+      a.n=+row.getAttribute('r');return a});
+  }
+  return out;
+}
+
+function aFecha(v){
+  if(typeof v==='number')return v>30000&&v<80000?new Date((Math.floor(v)-25569)*864e5).toISOString().slice(0,10):null;
+  const s=String(v??'').trim();let m,y,mo,d;
+  if(m=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))[,y,mo,d]=m;
+  else if(m=s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/))[,d,mo,y]=m;
+  else return null;
+  const f=new Date(Date.UTC(y,mo-1,d));
+  return f.getUTCMonth()===mo-1&&f.getUTCDate()===+d?f.toISOString().slice(0,10):null;
+}
+function aNumero(v,def){
+  if(v===undefined||String(v).trim()==='')return def;
+  if(typeof v==='number')return v;
+  let s=v.replace(/[$\s]/g,'');
+  if(/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(s))s=s.replace(/\./g,'');
+  return Number(s.replace(',','.'));
+}
+const huella=s=>{let a=2166136261,b=5381;for(const ch of s){a=Math.imul(a^ch.charCodeAt(0),16777619);b=Math.imul(b,33)^ch.charCodeAt(0)}return 'imp'+(a>>>0).toString(36)+(b>>>0).toString(36)};
+
+function convertir(libro){
+  const nuevos={produccion:[],ventas:[],gastos:[]},errores=[],vistos={};let hojas=0;
+  for(const[col,[nombre,cab]]of Object.entries(HOJAS)){
+    const filas=libro[norm(nombre)];if(!filas?.length)continue;hojas++;
+    const pos=cab.map(c=>[...filas[0]].findIndex(x=>norm(x)===norm(c)));
+    for(const fila of filas.slice(1)){
+      const v=pos.map(i=>i<0?'':fila[i]??'');
+      if(v.every(x=>String(x).trim()===''))continue;
+      const mal=t=>errores.push(`${nombre}, fila ${fila.n}: ${t}`),fecha=aFecha(v[0]);
+      if(!fecha){mal('fecha no válida (usa día/mes/año)');continue}
+      const txt=x=>String(x).trim();let r;
+      const ok=(...n)=>n.every(x=>Number.isFinite(x)&&x>=0);
+      if(col==='produccion'){
+        const[b,ro,de]=[1,2,3].map(i=>aNumero(v[i],0));
+        if(!ok(b,ro,de)||![b,ro,de].every(Number.isInteger)||!(b+ro+de>0)){mal('revisa las cantidades de huevos');continue}
+        r={fecha,buenos:b,rotos:ro,descartados:de,obs:txt(v[4])};
+      }else if(col==='ventas'){
+        const tipo=norm(v[2]).replace(/s$/,'')||'cubeta',cantidad=aNumero(v[3],0),porCubeta=aNumero(v[8],db.cfg.porCubeta);
+        const precio=aNumero(v[4],tipo==='huevo'?db.cfg.pHuevo:db.cfg.pCubeta),descuento=aNumero(v[5],0),total=Math.round(cantidad*precio-descuento),pagado=aNumero(v[6],total);
+        if(!['cubeta','huevo'].includes(tipo)){mal('la presentación debe ser cubeta o huevo');continue}
+        if(!ok(cantidad,precio,descuento,total,pagado,porCubeta)||!Number.isInteger(cantidad)||!cantidad||!porCubeta||pagado>total){mal('revisa cantidad, precio, descuento o pagado');continue}
+        r={fecha,cliente:txt(v[1])||'Sin nombre',tipo,cantidad,porCubeta,precio,descuento,huevos:cantidad*(tipo==='cubeta'?porCubeta:1),total,pagado,metodo:txt(v[7])||'Efectivo'};
+      }else{
+        const cantidad=aNumero(v[3],1),unit=aNumero(v[4],0),total=Math.round(cantidad*unit);
+        if(!ok(cantidad,unit,total)||!total){mal('revisa cantidad y valor unitario');continue}
+        r={fecha,categoria:txt(v[1])||'Otros',desc:txt(v[2]),cantidad,unit,total,proveedor:txt(v[5])};
+      }
+      // mismo contenido = mismo id, así subir dos veces el archivo no duplica
+      const clave=col+JSON.stringify(r),n=vistos[clave]=(vistos[clave]||0)+1;
+      nuevos[col].push({id:huella(clave+n),...r});
+    }
+  }
+  if(!hojas)errores.push('El archivo no tiene las hojas Produccion, Ventas o Gastos de la plantilla.');
+  return {nuevos,errores};
+}
+
+async function subirExcel(file){
+  let res;
+  try{res=convertir(await leerXlsx(file))}catch{return aviso('No pude leer el archivo. Debe ser un Excel .xlsx.')}
+  const{nuevos,errores}=res;
+  if(errores.length)return modal('Corrige el archivo',`<p>No se subió nada. Hay ${errores.length} error(es):</p>${errores.slice(0,12).map(x=>`<p>• ${esc(x)}</p>`).join('')}`,()=>'','Entendido');
+  const total=COLS.reduce((t,c)=>t+nuevos[c].length,0);
+  if(!total)return aviso('El archivo no tiene registros.');
+  const ids=new Set(COLS.flatMap(c=>db[c].map(x=>x.id))),rep=COLS.flatMap(c=>nuevos[c]).filter(x=>ids.has(x.id)).length;
+  const junta=c=>[...new Map([...db[c],...nuevos[c]].map(x=>[x.id,x])).values()];
+  const queda=sum(junta('produccion'),x=>x.buenos)-sum(junta('ventas'),x=>x.huevos);
+  confirmar(`Se van a subir ${nuevos.produccion.length} recolecciones, ${nuevos.ventas.length} ventas y ${nuevos.gastos.length} gastos.${rep?` ${rep} ya estaban y no se duplican.`:''}${queda<0?` OJO: el disponible quedaría en ${num(queda)} huevos; falta producción anterior.`:''}`,()=>{store.putMany(nuevos).then(()=>aviso('Información subida.')).catch(()=>aviso('No se pudo guardar. Revisa la conexión y las reglas.'))});
+}
+
+/* Crea un .xlsx (zip sin compresión) con las mismas columnas de la plantilla */
+function crearXlsx(hojas){
+  const enc=new TextEncoder(),x=s=>String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'').replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+  const letra=i=>String.fromCharCode(65+i),H='<?xml version="1.0" encoding="UTF-8"?>',ns='http://schemas.openxmlformats.org/',R=ns+'officeDocument/2006/relationships';
+  const celda=(v,c,f,esFecha)=>esFecha?`<c r="${letra(c)}${f}" s="1"><v>${Date.parse(v)/864e5+25569}</v></c>`:typeof v==='number'?`<c r="${letra(c)}${f}"><v>${v}</v></c>`:`<c r="${letra(c)}${f}" t="inlineStr"><is><t>${x(v??'')}</t></is></c>`;
+  const files=[['[Content_Types].xml',`${H}<Types xmlns="${ns}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${hojas.map((_,i)=>`<Override PartName="/xl/worksheets/s${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>`],
+    ['_rels/.rels',`${H}<Relationships xmlns="${ns}package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ['xl/workbook.xml',`${H}<workbook xmlns="${ns}spreadsheetml/2006/main" xmlns:r="${R}"><sheets>${hojas.map(([n],i)=>`<sheet name="${n}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('')}</sheets></workbook>`],
+    ['xl/_rels/workbook.xml.rels',`${H}<Relationships xmlns="${ns}package/2006/relationships">${hojas.map((_,i)=>`<Relationship Id="rId${i+1}" Type="${R}/worksheet" Target="worksheets/s${i+1}.xml"/>`).join('')}<Relationship Id="rId9" Type="${R}/styles" Target="styles.xml"/></Relationships>`],
+    ['xl/styles.xml',`${H}<styleSheet xmlns="${ns}spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs></styleSheet>`],
+    ...hojas.map(([,filas],i)=>[`xl/worksheets/s${i+1}.xml`,`${H}<worksheet xmlns="${ns}spreadsheetml/2006/main"><cols><col min="1" max="9" width="18" customWidth="1"/></cols><sheetData>${filas.map((r,f)=>`<row r="${f+1}">${r.map((v,c)=>celda(v,c,f+1,f>0&&c===0)).join('')}</row>`).join('')}</sheetData></worksheet>`])];
+  const crc=d=>{let c=~0;for(const b of d){c^=b;for(let k=0;k<8;k++)c=c>>>1^(0xedb88320&-(c&1))}return ~c>>>0};
+  const le=(...a)=>new Uint8Array(a.flatMap(([v,n])=>Array.from({length:n},(_,i)=>v>>>8*i&255)));
+  const partes=[],dir=[];let off=0;
+  for(const[nombre,t]of files){
+    const n=enc.encode(nombre),d=enc.encode(t),comun=[[20,2],[0,2],[0,2],[0,2],[33,2],[crc(d),4],[d.length,4],[d.length,4],[n.length,2],[0,2]];
+    partes.push(le([0x04034b50,4],...comun),n,d);
+    dir.push(le([0x02014b50,4],[20,2],...comun,[0,2],[0,2],[0,2],[0,4],[off,4]),n);
+    off+=30+n.length+d.length;
+  }
+  const tam=dir.reduce((s,a)=>s+a.length,0);
+  return new Blob([...partes,...dir,le([0x06054b50,4],[0,2],[0,2],[files.length,2],[files.length,2],[tam,4],[off,4],[0,2])],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+}
+function exportarTodo(){
+  const filas=(c,f)=>[HOJAS[c][1],...orden(db[c]).reverse().map(f)];
+  const blob=crearXlsx([
+    ['Produccion',filas('produccion',x=>[x.fecha,x.buenos,x.rotos,x.descartados,x.obs])],
+    ['Ventas',filas('ventas',x=>[x.fecha,x.cliente,x.tipo,x.cantidad,x.precio,x.descuento,x.pagado,x.metodo,x.porCubeta])],
+    ['Gastos',filas('gastos',x=>[x.fecha,x.categoria,x.desc,x.cantidad,x.unit,x.proveedor])]]);
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='codorniz-'+today()+'.xlsx';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
 
 /* ====== Ventanas y formularios ====== */
@@ -274,6 +420,7 @@ document.addEventListener('click',e=>{
   else if(d.rango){rango=+d.rango;render()}
   else if(d.new)formulario(d.new);
   else if('csv'in d)descargarCSV();
+  else if('todo'in d)exportarTodo();
   else if('pdf'in d)print();
   else if(d.edit){const[c,id]=d.edit.split(':');formulario(c,db[c].find(x=>x.id===id))}
   else if(d.del){const[c,id]=d.del.split(':');
@@ -287,7 +434,7 @@ document.addEventListener('click',e=>{
   else if('ejemplo'in d)confirmar('Se reemplaza lo que hayas escrito.',()=>store.reset(ejemplo()));
   else if('copiar'in d)navigator.clipboard.writeText(JSON.stringify(db)).then(()=>aviso('Datos copiados. Pégalos en una nota o correo.')).catch(()=>aviso('Este navegador no permitió copiar.'));
 });
-document.addEventListener('change',e=>{if(e.target.id==='mes'&&e.target.value){mesSel=e.target.value;render()}});
+document.addEventListener('change',e=>{if(e.target.id==='xl'&&e.target.files[0]){subirExcel(e.target.files[0]);e.target.value='';return}if(e.target.id==='mes'&&e.target.value){mesSel=e.target.value;render()}});
 document.addEventListener('submit',e=>{if(e.target.id!=='cf')return;e.preventDefault();
   const v=Object.fromEntries(new FormData(e.target));for(const k in v)if(k!=='nombre')v[k]=+v[k];
   if(v.ponedoras>v.aves)return aviso('Las ponedoras no pueden ser más que las codornices.');
